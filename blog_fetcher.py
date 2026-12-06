@@ -6,6 +6,8 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -13,11 +15,11 @@ from tavily import TavilyClient
 
 from LLM_Inference import llm_call
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
-MAX_CHARS_PER_SOURCE = 8000
-MAX_CHARS_PER_LLM_BATCH = 12000
-MAX_SOURCES_PER_LLM_BATCH = 3
+MAX_CHARS_PER_SOURCE = 4500
+MAX_CHARS_PER_LLM_BATCH = 6500
+MAX_SOURCES_PER_LLM_BATCH = 2
 
 BLOG_SOURCES = {
     "OpenAI": "https://openai.com/blog",
@@ -129,6 +131,7 @@ def _parse_llm_json(raw: str) -> list[dict]:
 def fetch_blogs(
     extra_sources: dict[str, str] | None = None,
     selected_sources: dict[str, str] | None = None,
+    on_progress: Callable[[str, float], None] | None = None,
 ) -> list[dict]:
     """Extract blog posts directly from company blog listing pages."""
     today = datetime.now()
@@ -143,6 +146,9 @@ def fetch_blogs(
 
     tavily_client = _get_tavily_client()
     urls = list(sources.values())
+
+    if on_progress:
+        on_progress(f"Scraping {len(urls)} blog page(s) via Tavily...", 0.05)
 
     # Tavily extract supports up to 20 URLs per call
     all_content = []
@@ -182,6 +188,13 @@ def fetch_blogs(
     succeeded_batches = 0
 
     for idx, batch in enumerate(batches, start=1):
+        batch_names = ", ".join(item["source"] for item in batch)
+        if on_progress:
+            on_progress(
+                f"Extracting posts with LLM: batch {idx}/{len(batches)} ({batch_names})...",
+                0.15 + 0.85 * ((idx - 1) / len(batches)),
+            )
+
         extract_text = ""
         for item in batch:
             extract_text += f"\n--- SOURCE: {item['source']} (from {item['url']}) ---\n"
@@ -203,6 +216,9 @@ def fetch_blogs(
             last_error = e
             print(f"[llm] Batch {idx}/{len(batches)} error: {e}")
 
+    if on_progress:
+        on_progress(f"Done: extracted {len(blogs)} post(s).", 1.0)
+
     if succeeded_batches == 0 and last_error is not None:
         raise RuntimeError(f"LLM extraction failed for all batches: {last_error}") from last_error
 
@@ -220,7 +236,7 @@ def _strip_boilerplate(raw: str) -> str:
             continue
         if re.match(r"^\s*\*\s*$", line):
             continue
-        if line.startswith("![Image"):
+        if line.startswith("!["):
             continue
         if "Skip to" in line:
             continue
@@ -229,8 +245,8 @@ def _strip_boilerplate(raw: str) -> str:
         kept.append(line)
 
     text = "\n".join(kept)
-    text = re.sub(r"\[!\[Image \d+\]\([^)]*\)\s*", "[", text)
-    text = re.sub(r"\* !\[Image \d+\]\([^)]*\)\s*", "", text)
+    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\s*", "[", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)\s*", "", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 

@@ -47,16 +47,22 @@ if fetch_clicked:
         st.error("Select at least one company or add a custom source.")
     else:
         active_sources = {k: BLOG_SOURCES[k] for k in selected}
-        with st.spinner(f"Fetching blogs from {len(active_sources) + len(extra)} source(s)..."):
-            try:
-                st.session_state.blogs = fetch_blogs(
-                    extra_sources=extra or None,
-                    selected_sources=active_sources,
-                )
-                st.session_state.last_updated = datetime.now()
-            except Exception as e:
-                st.error(f"Failed to fetch blogs: {e}")
-                st.stop()
+        progress_bar = st.progress(0.0, text=f"Starting fetch for {len(active_sources) + len(extra)} source(s)...")
+
+        def _update_progress(message: str, fraction: float) -> None:
+            progress_bar.progress(min(max(fraction, 0.0), 1.0), text=message)
+
+        try:
+            st.session_state.blogs = fetch_blogs(
+                extra_sources=extra or None,
+                selected_sources=active_sources,
+                on_progress=_update_progress,
+            )
+            st.session_state.last_updated = datetime.now()
+        except Exception as e:
+            progress_bar.empty()
+            st.error(f"Failed to fetch blogs: {e}")
+            st.stop()
         st.rerun()
 
 st.divider()
