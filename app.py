@@ -23,11 +23,18 @@ with st.sidebar:
     new_url = st.text_input("Blog page URL:", placeholder="e.g. https://x.ai/blog")
 
     st.divider()
+    include_undated = st.checkbox(
+        "Include posts without visible dates",
+        value=False,
+        help="Some blog listing pages don't show publish dates on cards.",
+    )
+
+    st.divider()
     st.caption(f"{len(selected)} source(s) selected")
 
 # ── Main ──
 st.title("AI Blogs Tracker")
-st.caption("Latest technical blogs from top AI companies & research labs")
+st.caption("Technical blogs published in the last 24 hours from top AI companies & research labs")
 
 col1, col2 = st.columns([3, 1])
 with col2:
@@ -57,6 +64,7 @@ if fetch_clicked:
                 extra_sources=extra or None,
                 selected_sources=active_sources,
                 on_progress=_update_progress,
+                include_undated=include_undated,
             )
             st.session_state.last_updated = datetime.now()
         except Exception as e:

@@ -48,16 +48,16 @@ Parse out individual blog posts and return them as a JSON array.
 For each post, extract:
 - "title": the blog post title
 - "url": full URL to the blog post (construct from relative paths if needed)
-- "published_date": the date shown (e.g. "Apr 08, 2026"), or "Recent" if not visible
+- "published_date": the exact date or relative time shown (e.g. "Dec 06, 2026", "5 hours ago"), or "Unknown" if not visible
 - "source": the company name
 
 Rules:
-- Only include posts from the LAST 2 MONTHS (after {two_months_ago})
+- Only include posts published in the LAST 24 HOURS (on {yesterday} or {today})
+- Exclude any post whose visible date is older than {yesterday}
 - Skip posts with no clear title or URL
 - Skip navigation links, footer links, category pages
 - If a URL is relative (like /news/some-post), prepend the site's base URL
 - Remove trailing metadata from titles (like "| OpenAI", "- Anthropic", etc.)
-- Include ALL qualifying posts — do not be selective, include everything recent
 
 Return ONLY the JSON array. No other text."""
 
@@ -151,10 +151,59 @@ def _parse_llm_json(raw: str) -> list[dict]:
         valid.append({
             "title": title,
             "url": url,
-            "published_date": str(entry.get("published_date") or "Recent").strip() or "Recent",
+            "published_date": str(entry.get("published_date") or "Unknown").strip() or "Unknown",
             "source": str(entry.get("source") or "Unknown").strip() or "Unknown",
         })
     return valid
+
+
+_DATE_FORMATS = (
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%b %d %Y",
+    "%B %d %Y",
+    "%Y-%m-%d",
+    "%Y/%m/%d",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%m/%d/%Y",
+)
+
+
+def _is_within_last_24h(published_date: str, now: datetime) -> bool | None:
+    """Return True if within ~24h window, False if clearly older, or None if undated."""
+    raw = (published_date or "").strip()
+    lower = raw.lower()
+    if not lower or lower in {"unknown", "recent", "n/a", "none", "tbd"}:
+        return None
+
+    if lower in {"just now", "today", "moments ago", "yesterday"}:
+        return True
+
+    if re.search(r"\b\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes)\s+ago\b", lower):
+        return True
+    if m := re.search(r"\b(\d+)\s*(?:h|hr|hrs|hour|hours)\s+ago\b", lower):
+        return int(m.group(1)) <= 24
+    if m := re.search(r"\b(\d+)\s*(?:d|day|days)\s+ago\b", lower):
+        return int(m.group(1)) <= 1
+    if re.search(r"\b\d+\s*(?:w|wk|wks|week|weeks|mo|mon|month|months|y|yr|yrs|year|years)\s+ago\b", lower):
+        return False
+
+    cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+
+    if iso_match := re.search(r"\b(\d{4}-\d{2}-\d{2})\b", cleaned):
+        parsed_date = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
+        return (now.date() - timedelta(days=1)) <= parsed_date <= (now.date() + timedelta(days=1))
+
+    for fmt in _DATE_FORMATS:
+        try:
+            parsed_date = datetime.strptime(cleaned, fmt).date()
+            return (now.date() - timedelta(days=1)) <= parsed_date <= (now.date() + timedelta(days=1))
+        except ValueError:
+            continue
+
+    return None
 
 
 def _parse_retry_delay(err_msg: str, default: float = 12.0) -> float:
@@ -168,10 +217,11 @@ def fetch_blogs(
     extra_sources: dict[str, str] | None = None,
     selected_sources: dict[str, str] | None = None,
     on_progress: Callable[[str, float], None] | None = None,
+    include_undated: bool = False,
 ) -> list[dict]:
-    """Extract blog posts directly from company blog listing pages."""
+    """Extract blog posts published in the last 24 hours from company blog pages."""
     today = datetime.now()
-    two_months_ago = today - timedelta(days=60)
+    yesterday = today - timedelta(days=1)
 
     sources = dict(BLOG_SOURCES if selected_sources is None else selected_sources)
     if extra_sources:
@@ -214,7 +264,7 @@ def fetch_blogs(
 
     formatted_prompt = SYSTEM_PROMPT.format(
         today=today.strftime("%Y-%m-%d"),
-        two_months_ago=two_months_ago.strftime("%Y-%m-%d"),
+        yesterday=yesterday.strftime("%Y-%m-%d"),
     )
 
     blogs: list[dict] = []
@@ -247,6 +297,9 @@ def fetch_blogs(
                 batch_blogs = _parse_llm_json(llm_response)
                 succeeded_batches += 1
                 for post in batch_blogs:
+                    within_24h = _is_within_last_24h(post["published_date"], today)
+                    if within_24h is False or (within_24h is None and not include_undated):
+                        continue
                     if post["url"] not in seen_urls:
                         seen_urls.add(post["url"])
                         blogs.append(post)
