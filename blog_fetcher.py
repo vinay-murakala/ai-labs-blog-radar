@@ -6,11 +6,14 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
+import requests
 from dotenv import load_dotenv
 from tavily import TavilyClient
 
@@ -54,12 +57,98 @@ For each post, extract:
 Rules:
 - Only include posts published in the LAST {days} DAY(S) (on or after {cutoff_date}, up to {today})
 - Exclude any post whose visible date is older than {cutoff_date}
+- CRITICAL: Every "url" MUST be copied verbatim from "Verified links on page" or an explicit URL in the content below. NEVER invent, guess, or construct a URL slug from a title. If no exact URL is present for a post, skip that post.
 - Skip posts with no clear title or URL
 - Skip navigation links, footer links, category pages
-- If a URL is relative (like /news/some-post), prepend the site's base URL
 - Remove trailing metadata from titles (like "| OpenAI", "- Anthropic", etc.)
 
 Return ONLY the JSON array. No other text."""
+
+
+class _LinkExtractor(HTMLParser):
+    """Extract non-navigation anchor text and resolved URLs from a page."""
+
+    _SKIP_TAGS = {"nav", "footer", "script", "style", "noscript", "svg"}
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__()
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_a = False
+        self._href = ""
+        self._buf: list[str] = []
+        self.links: list[tuple[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+        if self._skip_depth == 0 and tag == "a":
+            href = dict(attrs).get("href") or ""
+            if href and not href.startswith(("#", "mailto:", "javascript:")):
+                resolved = urljoin(self.base_url, href)
+                if resolved.startswith(("http://", "https://")):
+                    self._in_a = True
+                    self._href = resolved
+                    self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_a and self._skip_depth == 0:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_a:
+            text = " ".join("".join(self._buf).split())
+            if len(text) >= 8:
+                self.links.append((text, self._href))
+            self._in_a = False
+        if tag in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+
+def _fetch_page_links(url: str) -> list[tuple[str, str]]:
+    """Fetch a listing page's HTML and return deduplicated (title/anchor, full_url) pairs."""
+    try:
+        resp = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+            timeout=8,
+        )
+        if resp.status_code >= 400:
+            return []
+        parser = _LinkExtractor(resp.url)
+        parser.feed(resp.text)
+    except Exception:
+        return []
+
+    seen: set[str] = set()
+    unique: list[tuple[str, str]] = []
+    base_norm = _normalize_url(url)
+    for text, href in parser.links:
+        norm = _normalize_url(href)
+        if not norm or norm == base_norm or norm in seen:
+            continue
+        seen.add(norm)
+        unique.append((text[:140], href))
+    return unique
+
+
+def _build_source_content(cleaned_text: str, page_links: list[tuple[str, str]]) -> str:
+    """Combine verified HTML links with Tavily page text within the per-source character budget."""
+    if not page_links:
+        return cleaned_text[:MAX_CHARS_PER_SOURCE]
+
+    link_lines = []
+    used = 0
+    for text, href in page_links:
+        line = f"- {text} -> {href}"
+        if used + len(line) + 1 > 2400:
+            break
+        link_lines.append(line)
+        used += len(line) + 1
+
+    links_block = "Verified links on page:\n" + "\n".join(link_lines)
+    remaining = max(MAX_CHARS_PER_SOURCE - len(links_block) - 20, 800)
+    return f"{links_block}\n\nPage text:\n{cleaned_text[:remaining]}"
 
 
 def _get_tavily_client() -> TavilyClient:
@@ -244,6 +333,12 @@ def fetch_blogs(
     if on_progress:
         on_progress(f"Scraping {len(urls)} blog page(s) via Tavily...", 0.05)
 
+    # Fetch real <a href> links concurrently so the LLM uses verified URLs instead of guessing slugs
+    links_by_url: dict[str, list[tuple[str, str]]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        for url, links in zip(urls, pool.map(_fetch_page_links, urls)):
+            links_by_url[url] = links
+
     # Tavily extract supports up to 20 URLs per call
     all_content = []
     for i in range(0, len(urls), 20):
@@ -251,13 +346,20 @@ def fetch_blogs(
         try:
             result = tavily_client.extract(urls=batch)
             for r in result.get("results", []):
-                source_name = _url_to_source(r.get("url", ""), sources)
+                page_url = r.get("url", "")
+                source_name = _url_to_source(page_url, sources)
                 raw = r.get("raw_content", "")
                 cleaned = _strip_boilerplate(raw)
+                source_base_url = sources.get(source_name, page_url)
+                page_links = links_by_url.get(source_base_url) or links_by_url.get(page_url) or []
+                inline_urls = re.findall(r"https?://[^\s\)\]>\"']+", raw)
+                allowed_norms = {_normalize_url(href) for _, href in page_links}
+                allowed_norms.update(_normalize_url(u) for u in inline_urls)
                 all_content.append({
                     "source": source_name,
-                    "url": r.get("url", ""),
-                    "content": cleaned[:MAX_CHARS_PER_SOURCE],
+                    "url": page_url,
+                    "content": _build_source_content(cleaned, page_links),
+                    "allowed_norms": allowed_norms,
                 })
             failed = result.get("failed_results", [])
             if failed:
@@ -292,10 +394,12 @@ def fetch_blogs(
             )
 
         extract_text = ""
+        batch_allowed_norms: set[str] = set()
         for item in batch:
             extract_text += f"\n--- SOURCE: {item['source']} (from {item['url']}) ---\n"
             extract_text += item["content"]
             extract_text += "\n"
+            batch_allowed_norms.update(item.get("allowed_norms", ()))
 
         for attempt in range(3):
             try:
@@ -306,6 +410,8 @@ def fetch_blogs(
                 batch_blogs = _parse_llm_json(llm_response)
                 succeeded_batches += 1
                 for post in batch_blogs:
+                    if batch_allowed_norms and _normalize_url(post["url"]) not in batch_allowed_norms:
+                        continue
                     within_window = _is_within_days(post["published_date"], today, days=days)
                     if within_window is False or (within_window is None and not include_undated):
                         continue

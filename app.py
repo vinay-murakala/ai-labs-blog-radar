@@ -104,7 +104,10 @@ if st.session_state.blogs:
     filter_sources = st.multiselect("Filter by source:", source_list, default=source_list)
 
     filtered = [b for b in st.session_state.blogs if b.get("source") in filter_sources]
-    st.markdown(f"**{len(filtered)} blog(s)**")
+    tf_days = st.session_state.last_days or 1
+    st.markdown(f"**{len(filtered)} blog(s)** from {len(source_list)} source(s) in the last {tf_days} day(s)")
+    if len(source_list) < len(selected):
+        st.caption("Sources without posts in this timeframe are hidden. Increase **Timeframe** in the sidebar to see older posts.")
 
     for blog in filtered:
         with st.container():
@@ -119,4 +122,5 @@ if st.session_state.blogs:
                 st.caption(f"📅 {pub}")
             st.divider()
 elif st.session_state.last_updated:
-    st.info("No blogs found. Try again or add more sources.")
+    tf_days = st.session_state.last_days or 1
+    st.info(f"No blogs found in the last {tf_days} day(s). Try increasing **Timeframe** in the sidebar.")
