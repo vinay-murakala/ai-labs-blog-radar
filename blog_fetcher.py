@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -17,8 +18,8 @@ from LLM_Inference import llm_call
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-MAX_CHARS_PER_SOURCE = 4500
-MAX_CHARS_PER_LLM_BATCH = 6500
+MAX_CHARS_PER_SOURCE = 3500
+MAX_CHARS_PER_LLM_BATCH = 4500
 MAX_SOURCES_PER_LLM_BATCH = 2
 
 BLOG_SOURCES = {
@@ -92,6 +93,27 @@ def _batch_content(
     return batches
 
 
+def _salvage_json_objects(text: str) -> list[dict]:
+    """Recover complete JSON objects from a truncated JSON array response."""
+    decoder = json.JSONDecoder()
+    items: list[dict] = []
+    idx = text.find("[")
+    if idx == -1:
+        idx = 0
+    while idx < len(text):
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                items.append(obj)
+            idx = end
+        except json.JSONDecodeError:
+            idx = brace + 1
+    return items
+
+
 def _parse_llm_json(raw: str) -> list[dict]:
     """Extract and validate a JSON list of blog dicts from LLM output."""
     clean = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
@@ -99,14 +121,21 @@ def _parse_llm_json(raw: str) -> list[dict]:
         clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
         clean = clean.rsplit("```", 1)[0].strip()
 
+    parsed: object
     try:
         parsed = json.loads(clean)
     except json.JSONDecodeError:
         start = clean.find("[")
         end = clean.rfind("]")
-        if start == -1 or end <= start:
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(clean[start : end + 1])
+            except json.JSONDecodeError:
+                parsed = _salvage_json_objects(clean)
+        else:
+            parsed = _salvage_json_objects(clean)
+        if not parsed:
             raise
-        parsed = json.loads(clean[start : end + 1])
 
     if not isinstance(parsed, list):
         return []
@@ -126,6 +155,13 @@ def _parse_llm_json(raw: str) -> list[dict]:
             "source": str(entry.get("source") or "Unknown").strip() or "Unknown",
         })
     return valid
+
+
+def _parse_retry_delay(err_msg: str, default: float = 12.0) -> float:
+    match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", err_msg, re.IGNORECASE)
+    if match:
+        return min(max(float(match.group(1)) + 1.0, 2.0), 60.0)
+    return default
 
 
 def fetch_blogs(
@@ -189,10 +225,11 @@ def fetch_blogs(
 
     for idx, batch in enumerate(batches, start=1):
         batch_names = ", ".join(item["source"] for item in batch)
+        progress_val = 0.15 + 0.85 * ((idx - 1) / len(batches))
         if on_progress:
             on_progress(
                 f"Extracting posts with LLM: batch {idx}/{len(batches)} ({batch_names})...",
-                0.15 + 0.85 * ((idx - 1) / len(batches)),
+                progress_val,
             )
 
         extract_text = ""
@@ -201,20 +238,34 @@ def fetch_blogs(
             extract_text += item["content"]
             extract_text += "\n"
 
-        try:
-            llm_response = llm_call(
-                system_prompt=formatted_prompt,
-                user_prompt=f"Blog page contents:\n{extract_text}",
-            )
-            batch_blogs = _parse_llm_json(llm_response)
-            succeeded_batches += 1
-            for post in batch_blogs:
-                if post["url"] not in seen_urls:
-                    seen_urls.add(post["url"])
-                    blogs.append(post)
-        except Exception as e:
-            last_error = e
-            print(f"[llm] Batch {idx}/{len(batches)} error: {e}")
+        for attempt in range(3):
+            try:
+                llm_response = llm_call(
+                    system_prompt=formatted_prompt,
+                    user_prompt=f"Blog page contents:\n{extract_text}",
+                )
+                batch_blogs = _parse_llm_json(llm_response)
+                succeeded_batches += 1
+                for post in batch_blogs:
+                    if post["url"] not in seen_urls:
+                        seen_urls.add(post["url"])
+                        blogs.append(post)
+                break
+            except Exception as e:
+                err_str = str(e)
+                if attempt < 2 and ("429" in err_str or "rate_limit" in err_str.lower()):
+                    wait_s = _parse_retry_delay(err_str)
+                    if on_progress:
+                        on_progress(
+                            f"Rate limited on batch {idx}/{len(batches)} — waiting {wait_s:.0f}s...",
+                            progress_val,
+                        )
+                    print(f"[llm] Batch {idx}/{len(batches)} rate limited, sleeping {wait_s:.1f}s")
+                    time.sleep(wait_s)
+                    continue
+                last_error = e
+                print(f"[llm] Batch {idx}/{len(batches)} error: {e}")
+                break
 
     if on_progress:
         on_progress(f"Done: extracted {len(blogs)} post(s).", 1.0)
