@@ -1,27 +1,31 @@
 
 
-from openai import OpenAI
-
 import os
 from dotenv import load_dotenv
+from openai import OpenAI
 
 load_dotenv()
-api_key = os.getenv("api_key")
+
+DEFAULT_BASE_URL = os.getenv("LLM_BASE_URL") or "http://localhost:1234/v1"
+DEFAULT_MODEL = os.getenv("LLM_MODEL") or "qwen/qwen3.5-9b"
+api_key = os.getenv("api_key") or os.getenv("LLM_API_KEY") or "lm-studio"
 
 client = OpenAI(
-base_url=" ADD YOUR PREFERED BASE URL (EVEN LOCAL MODEL USING OLLAMA)",
-api_key=api_key,
+    base_url=DEFAULT_BASE_URL,
+    api_key=api_key,
+    timeout=120.0,
 )
 
 
-def llm_call(system_prompt: str, user_prompt: str, model: str = "claude-sonnet-4-20250514") -> str:
+def llm_call(system_prompt: str, user_prompt: str, model: str = DEFAULT_MODEL) -> str:
+    """Send a chat completion request to the configured OpenAI-compatible endpoint."""
     completion = client.chat.completions.create(
         model=model,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        extra_body={"thinking": {"type": "enabled", "budget_tokens": 5000}},
+        temperature=0,
     )
-    return completion.choices[0].message.content
+    return completion.choices[0].message.content or ""
 

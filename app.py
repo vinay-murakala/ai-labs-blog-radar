@@ -39,18 +39,24 @@ with col1:
         st.warning("Click **Fetch Latest** to load blogs.")
 
 if fetch_clicked:
-    if not selected:
-        st.error("Select at least one company.")
-    else:
-        extra = {}
-        if new_name and new_url:
-            extra[new_name] = new_url
+    extra = {}
+    if new_name.strip() and new_url.strip():
+        extra[new_name.strip()] = new_url.strip()
 
-        with st.spinner(f"Fetching blogs from {len(selected)} sources... (this takes ~20s)"):
-            active_sources = {k: BLOG_SOURCES[k] for k in selected}
-            active_sources.update(extra)
-            st.session_state.blogs = fetch_blogs(extra_sources=extra if extra else None)
-            st.session_state.last_updated = datetime.now()
+    if not selected and not extra:
+        st.error("Select at least one company or add a custom source.")
+    else:
+        active_sources = {k: BLOG_SOURCES[k] for k in selected}
+        with st.spinner(f"Fetching blogs from {len(active_sources) + len(extra)} source(s)..."):
+            try:
+                st.session_state.blogs = fetch_blogs(
+                    extra_sources=extra or None,
+                    selected_sources=active_sources,
+                )
+                st.session_state.last_updated = datetime.now()
+            except Exception as e:
+                st.error(f"Failed to fetch blogs: {e}")
+                st.stop()
         st.rerun()
 
 st.divider()
@@ -66,7 +72,9 @@ if st.session_state.blogs:
         with st.container():
             c1, c2 = st.columns([4, 1])
             with c1:
-                st.markdown(f"### [{blog['title']}]({blog['url']})")
+                title = blog.get("title", "Untitled")
+                url = blog.get("url", "#")
+                st.markdown(f"### [{title}]({url})")
             with c2:
                 st.caption(f"🏢 {blog.get('source', 'Unknown')}")
                 pub = blog.get("published_date", "Recent")

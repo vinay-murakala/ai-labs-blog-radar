@@ -1,15 +1,23 @@
 
 
-import os
+from __future__ import annotations
+
 import json
+import os
+import re
 from datetime import datetime, timedelta
-from tavily import TavilyClient
+from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+from tavily import TavilyClient
+
 from LLM_Inference import llm_call
 
 load_dotenv()
 
-tavily_client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+MAX_CHARS_PER_SOURCE = 8000
+MAX_CHARS_PER_LLM_BATCH = 12000
+MAX_SOURCES_PER_LLM_BATCH = 3
 
 BLOG_SOURCES = {
     "OpenAI": "https://openai.com/blog",
@@ -51,15 +59,89 @@ Rules:
 Return ONLY the JSON array. No other text."""
 
 
-def fetch_blogs(extra_sources: dict[str, str] | None = None) -> list[dict]:
+def _get_tavily_client() -> TavilyClient:
+    api_key = os.getenv("TAVILY_API_KEY")
+    if not api_key:
+        raise RuntimeError("TAVILY_API_KEY is not set in .env or the environment.")
+    return TavilyClient(api_key=api_key)
+
+
+def _batch_content(
+    items: list[dict],
+    max_chars: int = MAX_CHARS_PER_LLM_BATCH,
+    max_items: int = MAX_SOURCES_PER_LLM_BATCH,
+) -> list[list[dict]]:
+    """Group extracted page contents into context-safe batches for local LLMs."""
+    batches: list[list[dict]] = []
+    current: list[dict] = []
+    current_chars = 0
+
+    for item in items:
+        item_len = len(item["content"])
+        if current and (len(current) >= max_items or current_chars + item_len > max_chars):
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(item)
+        current_chars += item_len
+
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _parse_llm_json(raw: str) -> list[dict]:
+    """Extract and validate a JSON list of blog dicts from LLM output."""
+    clean = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+    if clean.startswith("```"):
+        clean = clean.split("\n", 1)[1] if "\n" in clean else clean[3:]
+        clean = clean.rsplit("```", 1)[0].strip()
+
+    try:
+        parsed = json.loads(clean)
+    except json.JSONDecodeError:
+        start = clean.find("[")
+        end = clean.rfind("]")
+        if start == -1 or end <= start:
+            raise
+        parsed = json.loads(clean[start : end + 1])
+
+    if not isinstance(parsed, list):
+        return []
+
+    valid: list[dict] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "").strip()
+        url = str(entry.get("url") or "").strip()
+        if not title or not url:
+            continue
+        valid.append({
+            "title": title,
+            "url": url,
+            "published_date": str(entry.get("published_date") or "Recent").strip() or "Recent",
+            "source": str(entry.get("source") or "Unknown").strip() or "Unknown",
+        })
+    return valid
+
+
+def fetch_blogs(
+    extra_sources: dict[str, str] | None = None,
+    selected_sources: dict[str, str] | None = None,
+) -> list[dict]:
     """Extract blog posts directly from company blog listing pages."""
     today = datetime.now()
     two_months_ago = today - timedelta(days=60)
 
-    sources = dict(BLOG_SOURCES)
+    sources = dict(BLOG_SOURCES if selected_sources is None else selected_sources)
     if extra_sources:
         sources.update(extra_sources)
 
+    if not sources:
+        return []
+
+    tavily_client = _get_tavily_client()
     urls = list(sources.values())
 
     # Tavily extract supports up to 20 URLs per call
@@ -75,7 +157,7 @@ def fetch_blogs(extra_sources: dict[str, str] | None = None) -> list[dict]:
                 all_content.append({
                     "source": source_name,
                     "url": r.get("url", ""),
-                    "content": cleaned[:8000],
+                    "content": cleaned[:MAX_CHARS_PER_SOURCE],
                 })
             failed = result.get("failed_results", [])
             if failed:
@@ -88,40 +170,48 @@ def fetch_blogs(extra_sources: dict[str, str] | None = None) -> list[dict]:
     if not all_content:
         return []
 
-    extract_text = ""
-    for item in all_content:
-        extract_text += f"\n--- SOURCE: {item['source']} (from {item['url']}) ---\n"
-        extract_text += item["content"]
-        extract_text += "\n"
-
     formatted_prompt = SYSTEM_PROMPT.format(
         today=today.strftime("%Y-%m-%d"),
         two_months_ago=two_months_ago.strftime("%Y-%m-%d"),
     )
 
-    try:
-        llm_response = llm_call(
-            system_prompt=formatted_prompt,
-            user_prompt=f"Blog page contents:\n{extract_text}",
-        )
+    blogs: list[dict] = []
+    seen_urls: set[str] = set()
+    batches = _batch_content(all_content)
+    last_error: Exception | None = None
+    succeeded_batches = 0
 
-        clean = llm_response.strip()
-        if clean.startswith("```"):
-            clean = clean.split("\n", 1)[1]
-            clean = clean.rsplit("```", 1)[0]
+    for idx, batch in enumerate(batches, start=1):
+        extract_text = ""
+        for item in batch:
+            extract_text += f"\n--- SOURCE: {item['source']} (from {item['url']}) ---\n"
+            extract_text += item["content"]
+            extract_text += "\n"
 
-        blogs = json.loads(clean)
-        print(f"[llm] Extracted {len(blogs)} blog posts")
-        return blogs
+        try:
+            llm_response = llm_call(
+                system_prompt=formatted_prompt,
+                user_prompt=f"Blog page contents:\n{extract_text}",
+            )
+            batch_blogs = _parse_llm_json(llm_response)
+            succeeded_batches += 1
+            for post in batch_blogs:
+                if post["url"] not in seen_urls:
+                    seen_urls.add(post["url"])
+                    blogs.append(post)
+        except Exception as e:
+            last_error = e
+            print(f"[llm] Batch {idx}/{len(batches)} error: {e}")
 
-    except (json.JSONDecodeError, Exception) as e:
-        print(f"[llm] Error: {e}")
-        return []
+    if succeeded_batches == 0 and last_error is not None:
+        raise RuntimeError(f"LLM extraction failed for all batches: {last_error}") from last_error
+
+    print(f"[llm] Extracted {len(blogs)} blog posts across {succeeded_batches}/{len(batches)} batches")
+    return blogs
 
 
 def _strip_boilerplate(raw: str) -> str:
     """Strip nav headers, footers, image refs, and markdown noise to maximize blog post data."""
-    import re
     lines = raw.split("\n")
 
     kept = []
@@ -145,8 +235,18 @@ def _strip_boilerplate(raw: str) -> str:
     return text.strip()
 
 
+def _normalize_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    netloc = parsed.netloc.lower().removeprefix("www.")
+    path = parsed.path.rstrip("/")
+    return f"{netloc}{path}"
+
+
 def _url_to_source(url: str, sources: dict[str, str]) -> str:
+    norm_url = _normalize_url(url)
+    best_match = ("Unknown", 0)
     for name, base_url in sources.items():
-        if base_url.rstrip("/") in url:
-            return name
-    return "Unknown"
+        norm_base = _normalize_url(base_url)
+        if norm_base and norm_base in norm_url and len(norm_base) > best_match[1]:
+            best_match = (name, len(norm_base))
+    return best_match[0]
