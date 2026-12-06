@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from tavily import TavilyClient
 
-from LLM_Inference import llm_call
+from LLM_Inference import get_config_value, llm_call
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -63,9 +63,9 @@ Return ONLY the JSON array. No other text."""
 
 
 def _get_tavily_client() -> TavilyClient:
-    api_key = os.getenv("TAVILY_API_KEY")
+    api_key = get_config_value("TAVILY_API_KEY")
     if not api_key:
-        raise RuntimeError("TAVILY_API_KEY is not set in .env or the environment.")
+        raise RuntimeError("TAVILY_API_KEY is not set in .env, environment, or Streamlit secrets.")
     return TavilyClient(api_key=api_key)
 
 

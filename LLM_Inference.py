@@ -10,13 +10,28 @@ from openai import OpenAI
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 
 
+def get_config_value(key: str, default: str = "") -> str:
+    """Read a config value from env vars (.env) or Streamlit Cloud secrets."""
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        import streamlit as st
+
+        if key in st.secrets:
+            return str(st.secrets[key])
+    except Exception:
+        pass
+    return default
+
+
 def _resolve_config() -> tuple[str, str, str]:
     load_dotenv(ENV_PATH, override=True)
-    base_url = os.getenv("LLM_BASE_URL") or "http://localhost:1234/v1"
+    base_url = get_config_value("LLM_BASE_URL", "http://localhost:1234/v1")
     is_local = "localhost" in base_url or "127.0.0.1" in base_url
     fallback_model = "qwen/qwen3.5-9b" if is_local else "openai/gpt-oss-20b"
-    model = os.getenv("LLM_MODEL") or fallback_model
-    key = os.getenv("api_key") or os.getenv("LLM_API_KEY") or "lm-studio"
+    model = get_config_value("LLM_MODEL", fallback_model)
+    key = get_config_value("api_key") or get_config_value("LLM_API_KEY") or "lm-studio"
     return base_url, key, model
 
 
