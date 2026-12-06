@@ -52,8 +52,8 @@ For each post, extract:
 - "source": the company name
 
 Rules:
-- Only include posts published in the LAST 24 HOURS (on {yesterday} or {today})
-- Exclude any post whose visible date is older than {yesterday}
+- Only include posts published in the LAST {days} DAY(S) (on or after {cutoff_date}, up to {today})
+- Exclude any post whose visible date is older than {cutoff_date}
 - Skip posts with no clear title or URL
 - Skip navigation links, footer links, category pages
 - If a URL is relative (like /news/some-post), prepend the site's base URL
@@ -170,8 +170,8 @@ _DATE_FORMATS = (
 )
 
 
-def _is_within_last_24h(published_date: str, now: datetime) -> bool | None:
-    """Return True if within ~24h window, False if clearly older, or None if undated."""
+def _is_within_days(published_date: str, now: datetime, days: int = 1) -> bool | None:
+    """Return True if within the last `days` window, False if older, or None if undated."""
     raw = (published_date or "").strip()
     lower = raw.lower()
     if not lower or lower in {"unknown", "recent", "n/a", "none", "tbd"}:
@@ -183,23 +183,29 @@ def _is_within_last_24h(published_date: str, now: datetime) -> bool | None:
     if re.search(r"\b\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes)\s+ago\b", lower):
         return True
     if m := re.search(r"\b(\d+)\s*(?:h|hr|hrs|hour|hours)\s+ago\b", lower):
-        return int(m.group(1)) <= 24
+        return int(m.group(1)) <= days * 24
     if m := re.search(r"\b(\d+)\s*(?:d|day|days)\s+ago\b", lower):
-        return int(m.group(1)) <= 1
-    if re.search(r"\b\d+\s*(?:w|wk|wks|week|weeks|mo|mon|month|months|y|yr|yrs|year|years)\s+ago\b", lower):
+        return int(m.group(1)) <= days
+    if m := re.search(r"\b(\d+)\s*(?:w|wk|wks|week|weeks)\s+ago\b", lower):
+        return int(m.group(1)) * 7 <= days
+    if m := re.search(r"\b(\d+)\s*(?:mo|mon|month|months)\s+ago\b", lower):
+        return int(m.group(1)) * 30 <= days
+    if re.search(r"\b\d+\s*(?:y|yr|yrs|year|years)\s+ago\b", lower):
         return False
 
     cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", raw, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
+    cutoff_date = now.date() - timedelta(days=days)
+    max_date = now.date() + timedelta(days=1)
 
     if iso_match := re.search(r"\b(\d{4}-\d{2}-\d{2})\b", cleaned):
         parsed_date = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
-        return (now.date() - timedelta(days=1)) <= parsed_date <= (now.date() + timedelta(days=1))
+        return cutoff_date <= parsed_date <= max_date
 
     for fmt in _DATE_FORMATS:
         try:
             parsed_date = datetime.strptime(cleaned, fmt).date()
-            return (now.date() - timedelta(days=1)) <= parsed_date <= (now.date() + timedelta(days=1))
+            return cutoff_date <= parsed_date <= max_date
         except ValueError:
             continue
 
@@ -218,10 +224,12 @@ def fetch_blogs(
     selected_sources: dict[str, str] | None = None,
     on_progress: Callable[[str, float], None] | None = None,
     include_undated: bool = False,
+    days: int = 1,
 ) -> list[dict]:
-    """Extract blog posts published in the last 24 hours from company blog pages."""
+    """Extract blog posts published within the last `days` day(s) from company blog pages."""
+    days = max(int(days), 1)
     today = datetime.now()
-    yesterday = today - timedelta(days=1)
+    cutoff = today - timedelta(days=days)
 
     sources = dict(BLOG_SOURCES if selected_sources is None else selected_sources)
     if extra_sources:
@@ -264,7 +272,8 @@ def fetch_blogs(
 
     formatted_prompt = SYSTEM_PROMPT.format(
         today=today.strftime("%Y-%m-%d"),
-        yesterday=yesterday.strftime("%Y-%m-%d"),
+        days=days,
+        cutoff_date=cutoff.strftime("%Y-%m-%d"),
     )
 
     blogs: list[dict] = []
@@ -297,8 +306,8 @@ def fetch_blogs(
                 batch_blogs = _parse_llm_json(llm_response)
                 succeeded_batches += 1
                 for post in batch_blogs:
-                    within_24h = _is_within_last_24h(post["published_date"], today)
-                    if within_24h is False or (within_24h is None and not include_undated):
+                    within_window = _is_within_days(post["published_date"], today, days=days)
+                    if within_window is False or (within_window is None and not include_undated):
                         continue
                     if post["url"] not in seen_urls:
                         seen_urls.add(post["url"])
